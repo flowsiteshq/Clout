@@ -244,6 +244,8 @@ export type Inquiry = {
   notes: string;
 };
 export type RecordRow = Inquiry & {
+  checkedIn: number;
+  referral: string;
   nyId: string;
   table: string;
   phone: string;
@@ -252,6 +254,7 @@ export type RecordRow = Inquiry & {
   created: number;
 };
 export type Night = {
+  referral: { code: string; visits: number; requests: number; confirmed: number } | null;
   registered: boolean;
   billing: { enabled: boolean; test: boolean; plan: string; status: string };
   name: string;

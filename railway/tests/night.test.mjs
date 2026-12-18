@@ -85,6 +85,7 @@ test('saved listings and profile changes are private, durable and limited to the
     host: false,
     registered: true,
     billing: {},
+    referral: null,
     saved: [],
     requests: [],
     inbox: [],

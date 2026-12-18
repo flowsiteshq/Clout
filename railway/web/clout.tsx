@@ -1,4 +1,5 @@
 'use client';
+import { QRCodeSVG } from 'qrcode.react';
 import { useEffect, useState, useRef, type ReactNode } from 'react';
 import {
   MapPin,
@@ -90,6 +91,22 @@ const typeOf = (id: string): Inquiry['kind'] =>
         : plans.some((p) => p.id === id)
           ? 'Membership'
           : 'Application';
+function readInvitation() {
+  try {
+    const incoming = new URLSearchParams(location.search).get('ref');
+    if (incoming && /^[a-zA-Z0-9]{12}$/.test(incoming)) return incoming.toUpperCase();
+    const value = JSON.parse(sessionStorage.getItem('clout-invite') || 'null');
+    return value?.expires > Date.now() ? value.code : '';
+  } catch {
+    return '';
+  }
+}
+function rememberInvitation(code: string) {
+  try {
+    if (code) sessionStorage.setItem('clout-invite', JSON.stringify({ code, expires: Date.now() + 3600000 }));
+    else sessionStorage.removeItem('clout-invite');
+  } catch {}
+}
 function Mark() {
   return (
     <svg width="39" height="37" viewBox="0 0 44 38" aria-hidden="true">
@@ -168,6 +185,9 @@ export default function Clout() {
   const [table, setTable] = useState(''),
     [accountMode, setAccountMode] = useState('login');
   const inflight = useRef<Promise<void> | null>(null);
+  const [referral, setReferral] = useState<string>(readInvitation);
+  const [findGuest, setFindGuest] = useState('');
+  const inviteLink = user?.referral ? location.origin + '/?ref=' + user.referral.code + '#ny-social' : '';
   const placeEl = useRef<HTMLDivElement>(null);
   const hero = slides[slide],
     venue = venues.find((v) => v.id === selected),
@@ -224,6 +244,7 @@ export default function Clout() {
   }
   useEffect(() => {
     mount(true);
+    if (new URLSearchParams(location.search).has('ref')) rememberInvitation(referral);
     function address() {
       const hash = location.hash.slice(1).toLowerCase();
       const next = sections.find((k) => k.toLowerCase() === hash);
@@ -374,6 +395,7 @@ export default function Clout() {
     act(
       {
         ...data,
+        notes: data.valet === 'on' ? 'Valet requested. ' + data.notes : data.notes,
         consent: data.consent === 'on',
         adult: data.adult === 'on',
         action: 'create',
@@ -385,6 +407,10 @@ export default function Clout() {
         day: dated ? date : '',
       },
       (x) => {
+        if (selected === 'ny-social') {
+          rememberInvitation('');
+          setReferral('');
+        }
         setCode(x.nyId || x.id.slice(0, 8).toUpperCase());
         show('Receipt');
       },
@@ -588,6 +614,23 @@ export default function Clout() {
           </p>
         )}
         {r.notes && <p>{r.notes}</p>}
+        {r.kind === 'Membership' && <p>Interest list only · No paid enrollment</p>}
+        {r.referral && <p>Invitation · {r.referral}</p>}
+        {!!r.checkedIn && (
+          <p className="arrived">
+            <CheckCircle2 size={17} /> Checked in
+          </p>
+        )}
+        {host && !r.checkedIn && !r.stale && r.nyId && r.state === 'Accepted' && (
+          <div className="linebtn">
+            <button
+              disabled={busy}
+              onClick={() => act({ action: 'checkIn', id: r.id }, () => note('Arrival recorded'))}
+            >
+              Check in
+            </button>
+          </div>
+        )}
         {r.state === 'Sending' && !host ? (
           <button
             className="inline"
@@ -607,7 +650,7 @@ export default function Clout() {
               Decline
             </button>
           </div>
-        ) : !host && (pending || r.state === 'Accepted') ? (
+        ) : !host && !r.checkedIn && (pending || r.state === 'Accepted') ? (
           revoke === r.id ? (
             <div className="linebtn">
               <button disabled={busy} onClick={() => confirmState(r, 'Cancelled')}>
@@ -628,7 +671,12 @@ export default function Clout() {
   const saved = choices.filter((item) => user?.saved.includes(item.id));
   const desk = (user?.inbox || []).filter(
     (r) =>
-      (queue === 'All requests' || queue === r.kind) && (status === 'All statuses' || status === r.state),
+      (queue === 'All requests' || queue === r.kind) &&
+      (status === 'All statuses' || status === r.state) &&
+      [r.nyId, r.guest, r.email, r.referral, r.id.slice(0, 8), nameOf(r.subject)]
+        .join(' ')
+        .toLowerCase()
+        .includes(findGuest.trim().toLowerCase()),
   );
   const nextPlan = plans.find((p) => p.id === selected) ?? plans[tier];
   return (
@@ -930,10 +978,20 @@ export default function Clout() {
                 )}
                 {person && <p>{person.info}</p>}
                 {selected === 'ny-social' && (
-                  <a className="inline tour" href={lounge + '&view=tables'}>
-                    <Orbit size={20} />
-                    Tour the 3D lounge
-                  </a>
+                  <div className="venueLinks">
+                    <a className="inline tour" href={lounge + '&view=tables'}>
+                      <Orbit size={20} />
+                      Tour the 3D lounge
+                    </a>
+                    <a
+                      className="inline tour"
+                      href="https://nysocial-houston-production.up.railway.app/#menus"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      View menus <ChevronRight size={16} />
+                    </a>
+                  </div>
                 )}
                 <button className="btn gold full" onClick={() => book(selected)}>
                   <CalendarDays />
@@ -1001,6 +1059,12 @@ export default function Clout() {
                       ? 'Request a table'
                       : nameOf(selected)}
               </h2>
+              {activeKind === 'Application' && job === 'Talent' && (
+                <p className="fine">
+                  Approved talent can share an invitation link and QR code, then track NY Social visits in My
+                  Night. Sign in or create a free account to use them after approval.
+                </p>
+              )}
               {activeKind === 'Application' && (
                 <label>
                   Apply as
@@ -1170,12 +1234,35 @@ export default function Clout() {
                   <input autoComplete="tel" type="tel" name="phone" maxLength={26} />
                 </label>
               )}
+              {selected === 'ny-social' && (
+                <label>
+                  Invitation code (optional)
+                  <input
+                    name="referral"
+                    autoComplete="off"
+                    maxLength={12}
+                    placeholder="From your host"
+                    value={referral}
+                    onChange={(e) => {
+                      const value = e.target.value.trim().toUpperCase();
+                      setReferral(value);
+                      rememberInvitation(value);
+                    }}
+                  />
+                </label>
+              )}
+              {selected === 'ny-social' && (
+                <label className="adult">
+                  <input type="checkbox" name="valet" />
+                  Ask the host about valet parking.
+                </label>
+              )}
               <label>
                 {!dated && activeKind === 'Application' ? 'Tell us about your work' : 'Notes (optional)'}
                 <textarea
                   name="notes"
                   rows={2}
-                  maxLength={600}
+                  maxLength={selected === 'ny-social' ? 575 : 600}
                   minLength={activeKind === 'Application' ? 3 : 0}
                   required={activeKind === 'Application'}
                   placeholder={
@@ -1316,7 +1403,13 @@ export default function Clout() {
               </div>
               <h2>My Night</h2>
               <div className="pills tabs">
-                {['Requests', 'Saved', 'Profile', ...(user?.host ? ['Host desk'] : [])].map((a) => (
+                {[
+                  'Requests',
+                  'Saved',
+                  'Profile',
+                  ...(user?.referral ? ['Invitations'] : []),
+                  ...(user?.host ? ['Host desk'] : []),
+                ].map((a) => (
                   <button key={a} aria-pressed={account === a} onClick={() => mine(a)}>
                     {a}
                   </button>
@@ -1440,6 +1533,9 @@ export default function Clout() {
                               { action: 'logout' },
                               () => {
                                 close();
+                                rememberInvitation('');
+                                setReferral('');
+                                setFindGuest('');
                                 note('Signed out');
                               },
                               '/api/auth',
@@ -1451,6 +1547,58 @@ export default function Clout() {
                         </button>
                       )}
                     </form>
+                  )}
+                  {account === 'Invitations' && user.referral && (
+                    <div className="invites">
+                      <div className="overline">
+                        <Crown size={17} />
+                        NY Social · Houston
+                      </div>
+                      <h3>Invite your guests</h3>
+                      <p>Share your link or let a guest scan this code to request a table.</p>
+                      <QRCodeSVG
+                        title="NY Social invitation"
+                        value={inviteLink}
+                        size={168}
+                        marginSize={4}
+                        level="M"
+                      />
+                      <strong>{user.referral.code}</strong>
+                      <input
+                        readOnly
+                        aria-label="Invitation link"
+                        value={inviteLink}
+                        onFocus={(e) => e.target.select()}
+                      />
+                      <button
+                        className="btn gold full"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(inviteLink);
+                            note('Invitation link copied');
+                          } catch {
+                            note('Select the invitation link to copy it.');
+                          }
+                        }}
+                      >
+                        Copy link
+                      </button>
+                      <div className="stats">
+                        {[
+                          [user.referral.requests, 'Requests'],
+                          [user.referral.confirmed, 'Confirmed'],
+                          [user.referral.visits, 'Visits'],
+                        ].map(([figure, label]) => (
+                          <div key={label}>
+                            <strong>{figure}</strong>
+                            {label}
+                          </div>
+                        ))}
+                      </div>
+                      <button className="inline" onClick={() => mine('Invitations')}>
+                        Refresh
+                      </button>
+                    </div>
                   )}
                   {account === 'Host desk' && !user.host && (
                     <>
@@ -1471,6 +1619,16 @@ export default function Clout() {
                         <button className="inline" onClick={() => mine('Host desk')}>
                           Refresh
                         </button>
+                      </div>
+                      <div className="query hostlookup">
+                        <Search size={18} />
+                        <input
+                          type="search"
+                          placeholder="Guest, reference or invitation"
+                          aria-label="Find guest"
+                          value={findGuest}
+                          onChange={(e) => setFindGuest(e.target.value)}
+                        />
                       </div>
                       <div className="deskfilters">
                         {[

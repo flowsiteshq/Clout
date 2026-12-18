@@ -1,3 +1,4 @@
+import { createReferrals } from './referrals.mjs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -49,6 +50,7 @@ const short = z
   .regex(/^[^\r\n]+$/);
 const id = z.string().uuid();
 const schema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('checkIn'), id }),
   z.object({ action: z.literal('save'), item: short, active: z.boolean() }),
   z.object({ action: z.literal('profile'), name: short, mood: short }),
   z.object({ action: z.literal('update'), id, state: z.enum(['Cancelled', 'Accepted', 'Declined']) }),
@@ -65,6 +67,7 @@ const schema = z.discriminatedUnion('action', [
     time: z.string().max(5),
     adult: z.literal(true),
     consent: z.boolean().optional(),
+    referral: z.string().trim().max(20).default(''),
     table: z.string().max(3).default(''),
     phone: z.string().trim().max(26).default(''),
   }),
@@ -127,6 +130,7 @@ export function createNight(db, bridge, billing) {
  owner TEXT NOT NULL,created INTEGER,state TEXT NOT NULL,receipt TEXT UNIQUE,nyId TEXT DEFAULT '',synced INTEGER DEFAULT 0);
  CREATE INDEX IF NOT EXISTS requests_owner ON requests(owner,created DESC);
  CREATE INDEX IF NOT EXISTS requests_created ON requests(created DESC);`);
+  const invitations = createReferrals(db);
   const find = db.prepare('SELECT * FROM requests WHERE id=?');
   const inflight = new Map();
   async function serial(id, run) {
@@ -140,9 +144,22 @@ export function createNight(db, bridge, billing) {
   }
   async function sync(row, action, status) {
     const { receipt, day: date, time, size: guests, table, guest: name, email, phone, notes } = row;
+    const source = action === 'create' ? invitations.lookup(row.id) : '';
     const b = await bridge(
       action === 'create'
-        ? { action, receipt, date, time, guests, table, name, email, phone, notes, consent: true }
+        ? {
+            action,
+            receipt,
+            date,
+            time,
+            guests,
+            table,
+            name,
+            email,
+            phone,
+            notes: source ? ('CLOUT referral ' + source + '\n' + notes).trim() : notes,
+            consent: true,
+          }
         : { action, receipt, ...(status ? { status } : {}) },
     );
     if (
@@ -201,6 +218,8 @@ export function createNight(db, bridge, billing) {
         .filter(Boolean)
         .map(({ receipt, owner, synced, ...r }) => ({
           ...r,
+          referral: invitations.lookup(r.id),
+          checkedIn: invitations.arrival(r.id),
           stale: failed.has(r.id) || todo.includes(r.id),
         }));
     const p = db.prepare('SELECT name,mood FROM profiles WHERE owner=?').get(u.id);
@@ -211,6 +230,7 @@ export function createNight(db, bridge, billing) {
       host: u.host,
       registered: u.registered,
       billing: billing.info(u),
+      referral: invitations.info(u),
       saved: db
         .prepare('SELECT item FROM saved WHERE owner=?')
         .all(u.id)
@@ -235,12 +255,22 @@ export function createNight(db, bridge, billing) {
     } else
       return serial(v.id, async () => {
         let row = find.get(v.id);
+        if (v.action === 'checkIn') {
+          if (!u.host) fail(403, 'Host access required.');
+          if (!row || !row.receipt || row.state !== 'Accepted') conflict();
+          if (!invitations.arrival(row.id)) {
+            const fresh = await sync(row, 'check');
+            if (fresh.state !== 'Accepted') conflict();
+          }
+          return { id: row.id, checkedIn: invitations.checkIn(u, row.id) };
+        }
         if (v.action === 'update') {
           const cancel = v.state === 'Cancelled';
           if (!cancel && !u.host) fail(403, 'Host access required.');
           if (
             !row ||
             (cancel && row.owner !== owner) ||
+            invitations.arrival(row.id) ||
             !['Pending', 'Contacted', ...(cancel ? ['Accepted'] : [])].includes(row.state)
           )
             conflict();
@@ -256,8 +286,14 @@ export function createNight(db, bridge, billing) {
         validate(v);
         const ny = v.subject === 'ny-social',
           retrying = !!row;
+        const referral = ny ? invitations.resolve(u, v.referral) : '';
         if (row) {
-          if (row.owner !== owner || fields.some((k) => row[k] !== v[k])) conflict();
+          if (
+            row.owner !== owner ||
+            invitations.lookup(row.id) !== referral ||
+            fields.some((k) => row[k] !== v[k])
+          )
+            conflict();
           if (row.state !== 'Sending') return { id: v.id, nyId: row.nyId, state: row.state };
         } else {
           if (
@@ -266,15 +302,23 @@ export function createNight(db, bridge, billing) {
               .get(owner, Date.now() - 3600000).n >= 30
           )
             fail(429, 'Too many requests. Please try again later.');
-          db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
-            ...fields.map((k) => v[k]),
-            owner,
-            Date.now(),
-            ny ? 'Sending' : 'Pending',
-            ny ? randomUUID() : null,
-            '',
-            0,
-          );
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+              ...fields.map((k) => v[k]),
+              owner,
+              Date.now(),
+              ny ? 'Sending' : 'Pending',
+              ny ? randomUUID() : null,
+              '',
+              0,
+            );
+            if (ny) invitations.attach(v.id, referral);
+            db.exec('COMMIT');
+          } catch (e) {
+            db.exec('ROLLBACK');
+            throw e;
+          }
           row = find.get(v.id);
         }
         if (!ny) return { id: v.id, state: 'Pending' };
