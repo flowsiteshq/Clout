@@ -1,0 +1,8 @@
+**
+!railway/
+!railway/**
+railway/node_modules
+railway/dist
+**/.env*
+**/*.sqlite*
+
