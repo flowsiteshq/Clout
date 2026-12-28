@@ -928,7 +928,7 @@ export default function Clout() {
             previews. Images are illustrative.
           </div>
         </div>
-      </footer>
+      <div style={{textAlign:"center",fontSize:"0.8125rem",padding:"12px 16px",color:"#cbd5e1"}}><a href="https://flow-sites.com/free-website-offer" target="_blank" rel="noopener noreferrer" style={{color:"inherit",textDecoration:"underline"}}>Created by FlowSites</a></div></footer>
       {pop && (
         <Pop key={pop} label={pop} close={close}>
           {pop === 'Details' && listing && (
