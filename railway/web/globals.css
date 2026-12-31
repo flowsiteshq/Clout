@@ -1927,3 +1927,123 @@ form.inside .fine {
   align-items: center;
   column-gap: 22px;
 }
+
+/* Two-hour evening tables and the venue door reader */
+.tableQuote,
+.bookingStatus,
+.passPrompt {
+  padding: 16px 18px;
+  background: linear-gradient(115deg, #31261d, #1c1919 70%);
+  border: 1px solid #ebc7914d;
+  border-radius: 15px;
+  margin: 16px 0;
+  overflow-wrap: anywhere;
+}
+.tableQuote > div,
+.doorReader .inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--gold);
+}
+.tableQuote > div:first-child {
+  margin: 0 0 10px;
+}
+.tableQuote strong {
+  font: 400 2.85rem/1 var(--serif);
+  letter-spacing: -0.035em;
+}
+.tableQuote span {
+  font-size: 0.88rem;
+  line-height: 1.3;
+}
+.inside .tableQuote p.fine,
+.inside .bookingStatus p.fine,
+.inside .passPrompt p.fine {
+  margin: 8px 0 0;
+  color: #d5cfc8;
+}
+.bookingStatus b {
+  font-size: 0.95rem;
+  color: var(--gold);
+}
+.bookingStatus .inline,
+.passPrompt .inline {
+  margin-top: 12px;
+}
+.bookingStatus .adult {
+  align-items: flex-start;
+}
+.doorReader {
+  margin-top: 15px;
+}
+.doorReader video,
+.doorPhoto {
+  max-width: 100%;
+  display: block;
+  border-radius: 16px;
+  margin: 14px auto 0;
+}
+.doorReader video {
+  width: 360px;
+  max-height: 270px;
+}
+.doorPhoto {
+  width: 190px;
+}
+.doorReader .inline svg {
+  width: 18px;
+}
+.cloutSign img {
+  display: block;
+  width: 100%;
+  border-radius: 12px;
+}
+.cloutSign {
+  margin: 18px 0 2px;
+  width: 100%;
+  display: block;
+}
+.cloutSign.fullView img {
+  max-width: 400px;
+  margin: auto;
+}
+.lateLine {
+  color: var(--gold);
+  font-weight: 700;
+  line-height: 1.5;
+}
+.afterhours {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  padding: 22px 0;
+}
+.afterhours b {
+  font-size: 1rem;
+  line-height: 1.55;
+}
+.afterhours small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.afterhours .inline {
+  display: flex;
+  align-items: center;
+  color: var(--gold);
+  gap: 8px;
+}
+.record .status {
+  text-align: right;
+}
+form input[readonly] {
+  color: #e1deda;
+}
+.inside .adult {
+  line-height: 1.45;
+}

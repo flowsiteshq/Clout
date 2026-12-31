@@ -1,3 +1,4 @@
+import { createSeatings } from './seatings.mjs';
 import { createReferrals } from './referrals.mjs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -50,7 +51,8 @@ const short = z
   .regex(/^[^\r\n]+$/);
 const id = z.string().uuid();
 const schema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('checkIn'), id }),
+  z.object({ action: z.literal('checkIn'), id, idChecked: z.boolean().optional() }),
+  z.object({ action: z.literal('payTable'), id }),
   z.object({ action: z.literal('save'), item: short, active: z.boolean() }),
   z.object({ action: z.literal('profile'), name: short, mood: short }),
   z.object({ action: z.literal('update'), id, state: z.enum(['Cancelled', 'Accepted', 'Declined']) }),
@@ -67,6 +69,8 @@ const schema = z.discriminatedUnion('action', [
     time: z.string().max(5),
     adult: z.literal(true),
     consent: z.boolean().optional(),
+    source: z.enum(['clout', 'ny-social']).default('clout'),
+    terms: z.boolean().default(false),
     referral: z.string().trim().max(20).default(''),
     table: z.string().max(3).default(''),
     phone: z.string().trim().max(26).default(''),
@@ -122,7 +126,7 @@ const states = {
   declined: 'Declined',
 };
 const fields = ['id', 'subject', 'kind', 'guest', 'email', 'day', 'time', 'size', 'notes', 'table', 'phone'];
-export function createNight(db, bridge, billing) {
+export function createNight(db, bridge, billing, pass) {
   db.exec(`CREATE TABLE IF NOT EXISTS saved(owner TEXT,item TEXT,PRIMARY KEY(owner,item));
  CREATE TABLE IF NOT EXISTS profiles(owner TEXT PRIMARY KEY,name TEXT,mood TEXT);
  CREATE TABLE IF NOT EXISTS requests(
@@ -131,6 +135,7 @@ export function createNight(db, bridge, billing) {
  CREATE INDEX IF NOT EXISTS requests_owner ON requests(owner,created DESC);
  CREATE INDEX IF NOT EXISTS requests_created ON requests(created DESC);`);
   const invitations = createReferrals(db);
+  const seats = createSeatings(db, billing, pass);
   const find = db.prepare('SELECT * FROM requests WHERE id=?');
   const inflight = new Map();
   async function serial(id, run) {
@@ -159,6 +164,7 @@ export function createNight(db, bridge, billing) {
             phone,
             notes: source ? ('CLOUT referral ' + source + '\n' + notes).trim() : notes,
             consent: true,
+            ...(seats.lookup(row.id) ? { tableOffer: 'clout-99' } : {}),
           }
         : { action, receipt, ...(status ? { status } : {}) },
     );
@@ -204,7 +210,10 @@ export function createNight(db, bridge, billing) {
           try {
             await serial(id, async () => {
               const r = find.get(id);
-              if (r) await sync(r, 'check');
+              if (r) {
+                await sync(r, 'check');
+                await seats.observe(find.get(id), sync);
+              }
             });
           } catch (e) {
             failed.add(id);
@@ -212,12 +221,13 @@ export function createNight(db, bridge, billing) {
         }
       }),
     );
-    const shape = (rows) =>
+    const shape = (rows, staff = false) =>
       rows
         .map((r) => find.get(r.id))
         .filter(Boolean)
         .map(({ receipt, owner, synced, ...r }) => ({
           ...r,
+          ...(seats.lookup(r.id) ? { offer: seats.info({ ...r, owner }, staff) } : {}),
           referral: invitations.lookup(r.id),
           checkedIn: invitations.arrival(r.id),
           stale: failed.has(r.id) || todo.includes(r.id),
@@ -236,7 +246,10 @@ export function createNight(db, bridge, billing) {
         .all(u.id)
         .map((r) => r.item),
       requests: shape(mine),
-      inbox: shape(queue),
+      inbox: shape(queue, true),
+      ...(pass
+        ? { pass: pass.read(u), tablePayments: billing.tables.info().enabled && !billing.tables.info().test }
+        : {}),
     };
   }
   async function change(u, body) {
@@ -246,6 +259,12 @@ export function createNight(db, bridge, billing) {
       owner = u.id;
     if (v.action === 'profile') {
       if (!categories.includes(v.mood)) invalid('Choose a category.');
+      if (
+        u.registered &&
+        pass?.read(u).memberId &&
+        db.prepare('SELECT name FROM profiles WHERE owner=?').get(owner)?.name !== v.name
+      )
+        invalid('Change your name in your Clout pass.');
       db.prepare('INSERT OR REPLACE INTO profiles VALUES (?,?,?)').run(owner, v.name, v.mood);
     } else if (v.action === 'save') {
       if (!choices.some((x) => x.id === v.item)) invalid('Unknown listing.');
@@ -255,12 +274,27 @@ export function createNight(db, bridge, billing) {
     } else
       return serial(v.id, async () => {
         let row = find.get(v.id);
+        if (v.action === 'payTable') {
+          if (!u.registered || !row || row.owner !== owner || !seats.lookup(row.id))
+            fail(403, 'Sign in to your reservation account.');
+          if (!pass.read(u).complete) invalid('Complete your profile first.');
+          if (row.state !== 'Accepted' || invitations.arrival(row.id)) conflict();
+          if ((await sync(row, 'check')).state !== 'Accepted') conflict();
+          seats.checkSeat(row);
+          return billing.tables.checkout(u, row);
+        }
         if (v.action === 'checkIn') {
           if (!u.host) fail(403, 'Host access required.');
           if (!row || !row.receipt || row.state !== 'Accepted') conflict();
           if (!invitations.arrival(row.id)) {
             const fresh = await sync(row, 'check');
             if (fresh.state !== 'Accepted') conflict();
+            if (seats.lookup(row.id)) {
+              if (!v.idChecked) invalid('Check the guest’s photo ID first.');
+              await billing.tables.refresh(row.id);
+              if (!seats.info(row).canCheckIn)
+                fail(409, 'A paid reservation in its check-in window is required.');
+            }
           }
           return { id: row.id, checkedIn: invitations.checkIn(u, row.id) };
         }
@@ -274,6 +308,11 @@ export function createNight(db, bridge, billing) {
             !['Pending', 'Contacted', ...(cancel ? ['Accepted'] : [])].includes(row.state)
           )
             conflict();
+          if (v.state === 'Accepted') {
+            seats.checkSeat(row);
+            const seat = seats.lookup(row.id);
+            if (seat && seat.starts <= Date.now() + 31 * 60000) fail(409, 'The payment window has closed.');
+          } else if (seats.lookup(row.id)) await billing.tables.cancel(row.id);
           if (row.receipt)
             return sync(
               row,
@@ -313,7 +352,10 @@ export function createNight(db, bridge, billing) {
               '',
               0,
             );
-            if (ny) invitations.attach(v.id, referral);
+            if (ny) {
+              seats.attach(u, v);
+              invitations.attach(v.id, referral);
+            }
             db.exec('COMMIT');
           } catch (e) {
             db.exec('ROLLBACK');
@@ -326,12 +368,34 @@ export function createNight(db, bridge, billing) {
           return await sync(row, 'create');
         } catch (e) {
           // Reconcile an uncertain delivery by its server-only receipt before any retry.
-          if (!retrying && [400, 429].includes(e.status))
+          if (!retrying && [400, 409, 429].includes(e.status))
             db.prepare("DELETE FROM requests WHERE id=? AND state='Sending'").run(v.id);
           throw e;
         }
       });
     return { ok: true };
   }
-  return { read, change };
+  async function maintain() {
+    pass?.purge();
+    for (const item of seats.expiring()) {
+      try {
+        await serial(item.id, () => seats.observe(find.get(item.id), sync));
+      } catch {
+        /* Keep the seat blocked until the venue acknowledges release. */
+      }
+    }
+  }
+  async function photo(user, id) {
+    if (!id && user.registered) return pass.photo(user.id);
+    if (!user.host || !id) fail(403, 'Photo access denied.');
+    return serial(id, async () => {
+      const row = find.get(id);
+      if (!row || invitations.arrival(id) || !seats.info(row)?.canCheckIn) fail(403, 'Photo access denied.');
+      if ((await sync(row, 'check')).state !== 'Accepted') conflict();
+      await billing.tables.refresh(id);
+      if (!seats.info(row).canCheckIn) conflict();
+      return pass.photo(row.owner);
+    });
+  }
+  return { read, change, maintain, photo, unavailable: seats.unavailable };
 }

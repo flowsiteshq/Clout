@@ -1,4 +1,7 @@
 'use client';
+import { GuestPass } from './guest-pass';
+import { Price, TableStatus, PassScanner, offerState } from './table';
+import { lateTable, nyeDate, tableStart } from './catalog';
 import { QRCodeSVG } from 'qrcode.react';
 import { useEffect, useState, useRef, type ReactNode } from 'react';
 import {
@@ -186,6 +189,12 @@ export default function Clout() {
     [accountMode, setAccountMode] = useState('login');
   const inflight = useRef<Promise<void> | null>(null);
   const [referral, setReferral] = useState<string>(readInvitation);
+  const resume = useRef(false);
+  const [source, setSource] = useState('clout');
+  const [unavailable, blocked] = useState<string[]>([]);
+  const late = lateTable(selected, date, time);
+  const special = selected === 'ny-social' && date === nyeDate;
+  const needsPass = late && !user?.pass?.complete;
   const [findGuest, setFindGuest] = useState('');
   const inviteLink = user?.referral ? location.origin + '/?ref=' + user.referral.code + '#ny-social' : '';
   const placeEl = useRef<HTMLDivElement>(null);
@@ -214,6 +223,8 @@ export default function Clout() {
     setPop(kind);
   }
   function close() {
+    resume.current = false;
+    if (location.pathname === '/tables') history.replaceState(null, '', '/');
     if (pop === 'Search') setQuery('');
     show('');
     if (!sections.some((t) => '#' + t.toLowerCase() === location.hash))
@@ -250,7 +261,26 @@ export default function Clout() {
       const next = sections.find((k) => k.toLowerCase() === hash);
       navigate(next || 'Discover', undefined, undefined, false);
       const seat = new URLSearchParams(location.search).get('table') || '';
-      if (hash === 'ny-social' && tables.includes(seat)) {
+      if (location.pathname === '/tables' && !hash) {
+        const data = new URLSearchParams(location.search);
+        const chosen = data.get('date') || '';
+        const day =
+          /^\d{4}-\d{2}-\d{2}$/.test(chosen) &&
+          chosen >= now.date &&
+          chosen <= addDate(now.date, 90) &&
+          Number.isFinite(Date.parse(chosen)) &&
+          addDate(chosen, 0) === chosen
+            ? chosen
+            : '';
+        const size = Number(data.get('party'));
+        bookLate(
+          tables.includes(seat) ? seat : '',
+          day,
+          data.get('time') || '',
+          Number.isInteger(size) && size >= 1 && size <= 12 ? size : 2,
+          data.get('source') === 'ny-social' ? 'ny-social' : 'clout',
+        );
+      } else if (hash === 'ny-social' && tables.includes(seat)) {
         history.replaceState(null, '', '/#ny-social');
         book('ny-social', seat);
       } else if (hash === 'night') mine();
@@ -285,6 +315,21 @@ export default function Clout() {
       document.removeEventListener('keydown', esc);
     };
   }, []);
+  useEffect(() => {
+    blocked([]);
+    if (pop !== 'Request' || !time || !date || selected !== 'ny-social' || special) return;
+    const controller = new AbortController();
+    fetch('/api/tables?' + new URLSearchParams({ date, time }), {
+      signal: controller.signal,
+      cache: 'no-store',
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((v) => {
+        if (!controller.signal.aborted && v?.unavailable) blocked(v.unavailable);
+      })
+      .catch(() => {}); // The server always checks the seat again before acceptance and payment.
+    return () => controller.abort();
+  }, [pop, time, date, selected, special]);
   useEffect(() => {
     if (!notice) return;
     const h = setTimeout(() => note(''), 3000);
@@ -367,7 +412,11 @@ export default function Clout() {
       '22:00',
       '23:00',
     ];
-    return base.filter((t) => d > now.date || t > now.time);
+    return base.filter(
+      (t) =>
+        (d > now.date || t > now.time) &&
+        (!lateTable(id, d, t) || tableStart(d, t) > Date.now() + 31 * 60000),
+    );
   }
   function configure(id: string, d = now.date) {
     const ev = events.find((e) => e.id === id),
@@ -376,9 +425,25 @@ export default function Clout() {
     setDate(day);
     setTime(ev?.time || times(id, day)[0] || '');
   }
+  function bookLate(seat = '', day = '', slot = '', size = 2, from = 'clout') {
+    book('ny-social', seat);
+    const today = now.date;
+    let d = day || (today === nyeDate ? addDate(today, 1) : today);
+    let slots = times('ny-social', d).filter((t) => t >= '21:00');
+    if (!slots.length && !day) {
+      d = addDate(d, 1);
+      slots = times('ny-social', d).filter((t) => t >= '21:00');
+    }
+    setDate(d);
+    setTime(slots.includes(slot) ? slot : slots[0] || '');
+    setCount(size);
+    setSource(from);
+  }
   function book(id: string, seat = '') {
+    setSource('clout');
+    resume.current = false;
     setTable(seat);
-    configure(id);
+    configure(id, id === 'ny-social' && now.date === nyeDate ? addDate(now.date, 1) : now.date);
     setCount(2);
     setRequestId(crypto.randomUUID());
     show('Request');
@@ -390,11 +455,15 @@ export default function Clout() {
   }
   function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (special || needsPass || (late && (!table || unavailable.includes(table)))) return;
     const data = Object.fromEntries(new FormData(e.currentTarget));
     const dated = ['Event', 'Venue', 'Talent'].includes(activeKind);
     act(
       {
         ...data,
+        source,
+        terms: data.terms === 'on',
+        ...(late && user ? { guest: user.name, email: user.email, phone: user.pass.phone } : {}),
         notes: data.valet === 'on' ? 'Valet requested. ' + data.notes : data.notes,
         consent: data.consent === 'on',
         adult: data.adult === 'on',
@@ -593,7 +662,11 @@ export default function Clout() {
           <span>
             {r.kind} · {r.nyId || r.id.slice(0, 8).toUpperCase()}
           </span>
-          <span className={'status ' + r.state}>{r.state === 'Sending' ? 'Unverified' : r.state}</span>
+          <span
+            className={'status ' + (r.offer && r.state === 'Accepted' && !r.offer.paid ? 'Pending' : r.state)}
+          >
+            {offerState(r)}
+          </span>
         </div>
         <h3>{nameOf(r.subject)}</h3>
         {r.day && (
@@ -605,6 +678,21 @@ export default function Clout() {
           <p>
             Table {r.table} · {seating(r.table)}
           </p>
+        )}
+        {r.offer && (
+          <TableStatus
+            r={r}
+            host={host}
+            busy={busy}
+            pay={() =>
+              act({ action: 'payTable', id: r.id }, (x) => {
+                if (x.url) location.assign(x.url);
+              })
+            }
+            check={() =>
+              act({ action: 'checkIn', id: r.id, idChecked: true }, () => note('Arrival recorded'))
+            }
+          />
         )}
         {r.stale && <p className="warning">NY Social hasn’t verified this status. Refresh to check again.</p>}
         {host && (
@@ -621,7 +709,7 @@ export default function Clout() {
             <CheckCircle2 size={17} /> Checked in
           </p>
         )}
-        {host && !r.checkedIn && !r.stale && r.nyId && r.state === 'Accepted' && (
+        {host && !r.offer && !r.checkedIn && !r.stale && r.nyId && r.state === 'Accepted' && (
           <div className="linebtn">
             <button
               disabled={busy}
@@ -650,7 +738,10 @@ export default function Clout() {
               Decline
             </button>
           </div>
-        ) : !host && !r.checkedIn && (pending || r.state === 'Accepted') ? (
+        ) : !host &&
+          !r.checkedIn &&
+          (!r.offer || ['unpaid', 'open', 'expired', 'refunded'].includes(r.offer.status)) &&
+          (pending || r.state === 'Accepted') ? (
           revoke === r.id ? (
             <div className="linebtn">
               <button disabled={busy} onClick={() => confirmState(r, 'Cancelled')}>
@@ -673,7 +764,7 @@ export default function Clout() {
     (r) =>
       (queue === 'All requests' || queue === r.kind) &&
       (status === 'All statuses' || status === r.state) &&
-      [r.nyId, r.guest, r.email, r.referral, r.id.slice(0, 8), nameOf(r.subject)]
+      [r.nyId, r.guest, r.email, r.referral, r.offer?.memberId, r.id.slice(0, 8), nameOf(r.subject)]
         .join(' ')
         .toLowerCase()
         .includes(findGuest.trim().toLowerCase()),
@@ -815,6 +906,20 @@ export default function Clout() {
               </div>
             </section>
             <div className="wrap">
+              <section className="afterhours" aria-label="NY Social evening reservations">
+                <div>
+                  <b>NY Social · $99 per table</b>
+                  <small>Two hours starting at 9 or 10 PM · Houston</small>
+                </div>
+                <button className="inline" onClick={() => bookLate()}>
+                  Choose your table <ChevronRight size={18} />
+                </button>
+                {now.date === nyeDate && (
+                  <a className="inline" href="https://nysocial-houston.mellowbuddy65536.chatgpt.site/nye">
+                    Tonight’s NYE sections <ChevronRight size={18} />
+                  </a>
+                )}
+              </section>
               <section className="section featured">
                 {title('Trending in Houston', 'Venues')}
                 <div className="grid">{venues.slice(0, 4).map(room)}</div>
@@ -916,6 +1021,7 @@ export default function Clout() {
             <button aria-label="Back to home" onClick={() => navigate('Discover')}>
               <Wordmark />
             </button>
+            <button onClick={() => show('Share')}>Share Clout</button>
             <button onClick={() => join('Venue')}>List a venue</button>
             <button onClick={() => join('Talent')}>Join as talent</button>
             <button onClick={() => join('Hospitality staff')}>Work with us</button>
@@ -928,9 +1034,59 @@ export default function Clout() {
             previews. Images are illustrative.
           </div>
         </div>
-      <div style={{textAlign:"center",fontSize:"0.8125rem",padding:"12px 16px",color:"#cbd5e1"}}><a href="https://flow-sites.com/free-website-offer" target="_blank" rel="noopener noreferrer" style={{color:"inherit",textDecoration:"underline"}}>Created by FlowSites</a></div></footer>
+        <div style={{ textAlign: 'center', fontSize: '0.8125rem', padding: '12px 16px', color: '#cbd5e1' }}>
+          <a
+            href="https://flow-sites.com/free-website-offer"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: 'inherit', textDecoration: 'underline' }}
+          >
+            Created by FlowSites
+          </a>
+        </div>
+      </footer>
       {pop && (
         <Pop key={pop} label={pop} close={close}>
+          {pop === 'Share' && (
+            <div className="pad">
+              <div className="overline">Clout Experience</div>
+              <h2>Invite your friends</h2>
+              <a
+                className="cloutSign fullView"
+                href="/photos/clout-night.webp"
+                target="_blank"
+                rel="noreferrer"
+              >
+                <img
+                  src="/photos/clout-night.webp"
+                  alt="Customize your night here. Scan to open clout.events."
+                />
+              </a>
+              <button
+                className="btn gold full"
+                onClick={() =>
+                  navigator.clipboard
+                    .writeText('https://clout.events')
+                    .then(() => note('Link copied'))
+                    .catch(() => setError('Share https://clout.events'))
+                }
+              >
+                Copy Clout link
+              </button>
+            </div>
+          )}
+          {pop === 'Pass' && user?.registered && (
+            <div className="pad">
+              <GuestPass
+                user={user}
+                onSaved={loadNight}
+                onContinue={() => {
+                  resume.current = false;
+                  show('Request');
+                }}
+              />
+            </div>
+          )}
           {pop === 'Details' && listing && (
             <>
               <div className={'detailphoto ' + (person ? 'portrait' : '')}>
@@ -985,13 +1141,16 @@ export default function Clout() {
                     </a>
                     <a
                       className="inline tour"
-                      href="https://nysocial-houston-production.up.railway.app/#menus"
+                      href="https://newyorksocialclub.club/#menus"
                       target="_blank"
                       rel="noopener noreferrer"
                     >
-                      View menus <ChevronRight size={16} />
+                      Dining, drinks &amp; hookah <ChevronRight size={16} />
                     </a>
                   </div>
+                )}
+                {selected === 'ny-social' && (
+                  <div className="lateLine">$99 per table · Two hours at 9 or 10 PM</div>
                 )}
                 <button className="btn gold full" onClick={() => book(selected)}>
                   <CalendarDays />
@@ -1059,6 +1218,11 @@ export default function Clout() {
                       ? 'Request a table'
                       : nameOf(selected)}
               </h2>
+              {selected === 'ny-social' && (
+                <div className="lateLine">
+                  {late ? '$99 per table · Two hours' : 'Evening tables from 9 PM · $99 for two hours'}
+                </div>
+              )}
               {activeKind === 'Application' && job === 'Talent' && (
                 <p className="fine">
                   Approved talent can share an invitation link and QR code, then track NY Social visits in My
@@ -1108,16 +1272,25 @@ export default function Clout() {
                     </a>
                   </div>
                   <label>
-                    Table preference
-                    <select name="table" value={table} onChange={(e) => setTable(e.target.value)}>
-                      <option value="">Host’s choice</option>
+                    {late ? 'Select a table' : 'Table preference'}
+                    <select
+                      required={late}
+                      name="table"
+                      value={table}
+                      onChange={(e) => setTable(e.target.value)}
+                    >
+                      <option value="">{late ? 'Choose a table' : 'Host’s choice'}</option>
                       {tables.map((t) => (
-                        <option key={t} value={t}>
+                        <option key={t} value={t} disabled={unavailable.includes(t)}>
                           Table {t} · {seating(t)}
+                          {unavailable.includes(t) ? ' · Unavailable' : ''}
                         </option>
                       ))}
                     </select>
                   </label>
+                  {unavailable.includes(table) && (
+                    <p className="warning">That table is already held. Choose another table or time.</p>
+                  )}
                   {table && (
                     <div className="seatview">
                       <img
@@ -1161,7 +1334,8 @@ export default function Clout() {
                           onChange={(e) => {
                             const day = e.target.value;
                             setDate(day);
-                            setTime(times(selected, day)[0] || '');
+                            const available = times(selected, day);
+                            setTime(available.includes(time) ? time : available[0] || '');
                           }}
                         />
                       </label>
@@ -1189,7 +1363,7 @@ export default function Clout() {
                       </div>
                     </div>
                   </div>
-                  {!party && (
+                  {!party && !special && (
                     <div className="slotgroup">
                       <span className="field">Arrival time · Houston</span>
                       <div className="slots">
@@ -1204,114 +1378,212 @@ export default function Clout() {
                   )}
                 </>
               )}
-              <div className="pair">
-                <label>
-                  Full name
-                  <input
-                    autoComplete="name"
-                    name="guest"
-                    maxLength={90}
-                    defaultValue={user?.name}
-                    required
-                    pattern=".*[^ ].*"
-                  />
-                </label>
-                <label>
-                  Email
-                  <input
-                    autoComplete="email"
-                    type="email"
-                    name="email"
-                    maxLength={254}
-                    defaultValue={user?.email}
-                    required
-                  />
-                </label>
-              </div>
-              {selected === 'ny-social' && (
-                <label>
-                  Phone (optional)
-                  <input autoComplete="tel" type="tel" name="phone" maxLength={26} />
-                </label>
-              )}
-              {selected === 'ny-social' && (
-                <label>
-                  Invitation code (optional)
-                  <input
-                    name="referral"
-                    autoComplete="off"
-                    maxLength={12}
-                    placeholder="From your host"
-                    value={referral}
-                    onChange={(e) => {
-                      const value = e.target.value.trim().toUpperCase();
-                      setReferral(value);
-                      rememberInvitation(value);
-                    }}
-                  />
-                </label>
-              )}
-              {selected === 'ny-social' && (
-                <label className="adult">
-                  <input type="checkbox" name="valet" />
-                  Ask the host about valet parking.
-                </label>
-              )}
-              <label>
-                {!dated && activeKind === 'Application' ? 'Tell us about your work' : 'Notes (optional)'}
-                <textarea
-                  name="notes"
-                  rows={2}
-                  maxLength={selected === 'ny-social' ? 575 : 600}
-                  minLength={activeKind === 'Application' ? 3 : 0}
-                  required={activeKind === 'Application'}
-                  placeholder={
-                    activeKind === 'Application'
-                      ? 'Business, role or portfolio link'
-                      : person
-                        ? 'Event type, location and duration'
-                        : dated
-                          ? 'Occasion, referral or seating preference'
-                          : 'What matters most to you?'
-                  }
-                />
-              </label>
-              <label className="adult">
-                <input type="checkbox" name="adult" required />
-                I’m 21 or older.
-              </label>
-              {selected === 'ny-social' ? (
-                <>
-                  <label className="adult">
-                    <input name="consent" type="checkbox" required />
-                    Share my request and contact details with NY Social for this reservation.
-                  </label>
-                  <p className="fine">Your table is subject to host confirmation. No payment is taken.</p>
-                </>
+              {special ? (
+                <div className="passPrompt">
+                  <h3>New Year’s Eve</h3>
+                  <p className="fine">
+                    December 31 has separate all-night section reservations. Guests must be 25 or older.
+                  </p>
+                  <a
+                    className="btn gold full"
+                    href={
+                      'https://nysocial-houston.mellowbuddy65536.chatgpt.site/nye' +
+                      (table ? '?section=' + table : '')
+                    }
+                  >
+                    View NY Social sections
+                  </a>
+                </div>
               ) : (
-                <p className="fine">
-                  {dated
-                    ? 'Preview listing · Send a nonbinding inquiry to CLOUT. No booking is made.'
-                    : 'For CLOUT team review. No payment is taken.'}
-                </p>
-              )}
-              <button className="btn gold full" disabled={busy || !user || (dated && !time)}>
-                {busy
-                  ? 'Saving…'
-                  : dated
-                    ? 'Submit request'
-                    : activeKind === 'Membership'
-                      ? 'Register interest'
-                      : 'Submit application'}
-              </button>
-              {!user && (
-                <button
-                  type="button"
-                  className="inline"
-                  onClick={() => refresh().catch((e) => setError(e.message))}
-                >
-                  Reconnect account
-                </button>
+                <>
+                  {late && <Price time={time} active={!!user?.tablePayments} />}
+                  {needsPass ? (
+                    <div className="passPrompt">
+                      <h3>Your Clout pass</h3>
+                      <p className="fine">
+                        Set up once for all participating venues. Use a check-in photo or show ID at the door.
+                        Your selections will be here when you return.
+                      </p>
+                      {user?.registered ? (
+                        <button type="button" className="btn gold full" onClick={() => show('Pass')}>
+                          Complete profile
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={!user}
+                            className="btn gold full"
+                            onClick={() => {
+                              resume.current = true;
+                              sign('register');
+                            }}
+                          >
+                            Create account
+                          </button>
+                          <button
+                            className="inline"
+                            type="button"
+                            disabled={!user}
+                            onClick={() => {
+                              resume.current = true;
+                              sign();
+                            }}
+                          >
+                            Sign in
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      {late && user ? (
+                        <div className="passPrompt">
+                          <b>{user.name}</b>
+                          <p className="fine">
+                            {user.email} · {user.pass.phone}
+                          </p>
+                          <button type="button" className="inline" onClick={() => show('Pass')}>
+                            Edit guest pass
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="pair">
+                            <label>
+                              Full name
+                              <input
+                                autoComplete="name"
+                                name="guest"
+                                maxLength={90}
+                                defaultValue={user?.name}
+                                required
+                                pattern=".*[^ ].*"
+                              />
+                            </label>
+                            <label>
+                              Email
+                              <input
+                                autoComplete="email"
+                                type="email"
+                                name="email"
+                                maxLength={254}
+                                defaultValue={user?.email}
+                                required
+                              />
+                            </label>
+                          </div>
+                          {selected === 'ny-social' && (
+                            <label>
+                              Phone (optional)
+                              <input autoComplete="tel" type="tel" name="phone" maxLength={26} />
+                            </label>
+                          )}
+                        </>
+                      )}
+                      {selected === 'ny-social' && (
+                        <label>
+                          Invitation code (optional)
+                          <input
+                            name="referral"
+                            autoComplete="off"
+                            maxLength={12}
+                            placeholder="From your host"
+                            value={referral}
+                            onChange={(e) => {
+                              const value = e.target.value.trim().toUpperCase();
+                              setReferral(value);
+                              rememberInvitation(value);
+                            }}
+                          />
+                        </label>
+                      )}
+                      {selected === 'ny-social' && (
+                        <label className="adult">
+                          <input type="checkbox" name="valet" />
+                          Ask the host about valet parking.
+                        </label>
+                      )}
+                      <label>
+                        {!dated && activeKind === 'Application'
+                          ? 'Tell us about your work'
+                          : 'Notes (optional)'}
+                        <textarea
+                          name="notes"
+                          rows={2}
+                          maxLength={selected === 'ny-social' ? 575 : 600}
+                          minLength={activeKind === 'Application' ? 3 : 0}
+                          required={activeKind === 'Application'}
+                          placeholder={
+                            activeKind === 'Application'
+                              ? 'Business, role or portfolio link'
+                              : person
+                                ? 'Event type, location and duration'
+                                : dated
+                                  ? 'Occasion, referral or seating preference'
+                                  : 'What matters most to you?'
+                          }
+                        />
+                      </label>
+                      <label className="adult">
+                        <input type="checkbox" name="adult" required />
+                        I’m 21 or older.
+                      </label>
+                      {selected === 'ny-social' ? (
+                        <>
+                          <label className="adult">
+                            <input name="consent" type="checkbox" required />
+                            Share my request and contact details with NY Social for this reservation.
+                          </label>
+                          {late ? (
+                            <label className="adult">
+                              <input name="terms" type="checkbox" required key={date + time + table} />I
+                              understand Clout charges $99 per table for two hours. This request does not
+                              charge my card.
+                            </label>
+                          ) : (
+                            <p className="fine">
+                              Your table is subject to host confirmation. No payment is taken.
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <p className="fine">
+                          {dated
+                            ? 'Preview listing · Send a nonbinding inquiry to CLOUT. No booking is made.'
+                            : 'For CLOUT team review. No payment is taken.'}
+                        </p>
+                      )}
+                      <button
+                        className="btn gold full"
+                        disabled={
+                          busy ||
+                          !user ||
+                          (dated && !time) ||
+                          (late && !table) ||
+                          (selected === 'ny-social' && unavailable.includes(table))
+                        }
+                      >
+                        {busy
+                          ? 'Saving…'
+                          : dated
+                            ? 'Submit request'
+                            : activeKind === 'Membership'
+                              ? 'Register interest'
+                              : 'Submit application'}
+                      </button>
+                      {!user && (
+                        <button
+                          type="button"
+                          className="inline"
+                          onClick={() => refresh().catch((e) => setError(e.message))}
+                        >
+                          Reconnect account
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
               )}
             </form>
           )}
@@ -1333,7 +1605,9 @@ export default function Clout() {
               )}
               <p>
                 {selected === 'ny-social'
-                  ? 'NY Social will review your table request.'
+                  ? late
+                    ? 'NY Social will review your request. Return to My Night to pay Clout $99 for two hours after approval. Your table is not confirmed yet.'
+                    : 'NY Social will review your table request.'
                   : 'Your request is with the CLOUT team.'}{' '}
                 Track the status or cancel in My Night.
               </p>
@@ -1350,7 +1624,9 @@ export default function Clout() {
                 act(
                   { action: accountMode, ...Object.fromEntries(new FormData(e.currentTarget)) },
                   () => {
-                    mine();
+                    if (resume.current) show('Request');
+                    else if (accountMode === 'register') mine('Profile');
+                    else mine();
                     note(accountMode === 'register' ? 'Account created' : 'Signed in');
                   },
                   '/api/auth',
@@ -1481,8 +1757,10 @@ export default function Clout() {
                         </button>
                       </div>
                     ))}
+                  {account === 'Profile' && user.registered && <GuestPass user={user} onSaved={loadNight} />}
                   {account === 'Profile' && (
                     <form
+                      key={user.name}
                       onSubmit={(e) => {
                         e.preventDefault();
                         act({ action: 'profile', ...Object.fromEntries(new FormData(e.currentTarget)) }, () =>
@@ -1490,10 +1768,14 @@ export default function Clout() {
                         );
                       }}
                     >
-                      <label>
-                        Name
-                        <input name="name" defaultValue={user.name} maxLength={96} required />
-                      </label>
+                      {user.registered ? (
+                        <input type="hidden" name="name" value={user.name} />
+                      ) : (
+                        <label>
+                          Name
+                          <input name="name" defaultValue={user.name} maxLength={96} required />
+                        </label>
+                      )}
                       <label>
                         Favorite setting
                         <select name="mood" defaultValue={user.mood}>
@@ -1504,7 +1786,7 @@ export default function Clout() {
                       </label>
                       <p className="fine">{user.email}</p>
                       <button className="btn gold full" disabled={busy}>
-                        Save profile
+                        {user.registered ? 'Save favorite setting' : 'Save profile'}
                       </button>
                       <p className="fine">
                         {user.registered
@@ -1611,8 +1893,8 @@ export default function Clout() {
                   {account === 'Host desk' && user.host && (
                     <>
                       <p className="fine">
-                        NY Social table decisions update both desks. Other decisions update My Night. No
-                        messages or charges are sent.
+                        NY Social decisions update both desks. Approve the table first. Only a confirmed $99
+                        payment lets the guest check in for an evening seating.
                       </p>
                       <div className="split">
                         <span>{user.inbox.filter((r) => r.state === 'Pending').length} pending</span>
@@ -1620,11 +1902,33 @@ export default function Clout() {
                           Refresh
                         </button>
                       </div>
+                      <PassScanner
+                        match={(value) => {
+                          setFindGuest(value);
+                          setQueue('All requests');
+                          setStatus('All statuses');
+                          mine('Host desk');
+                        }}
+                      />
+                      <details>
+                        <summary>Clout entrance sign</summary>
+                        <a
+                          className="cloutSign"
+                          href="/photos/clout-entry.webp"
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          <img
+                            src="/photos/clout-entry.webp"
+                            alt="Clout Experience. Customize your experience. Scan to open clout.events."
+                          />
+                        </a>
+                      </details>
                       <div className="query hostlookup">
                         <Search size={18} />
                         <input
                           type="search"
-                          placeholder="Guest, reference or invitation"
+                          placeholder="Guest, Clout ID, reference or invitation"
                           aria-label="Find guest"
                           value={findGuest}
                           onChange={(e) => setFindGuest(e.target.value)}

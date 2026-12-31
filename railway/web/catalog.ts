@@ -7,10 +7,10 @@ export const venues = [
     mood: 'Steakhouse & lounge',
     photo: 'social',
     detail:
-      'Begin with a cut from the grill. Stay for the low lights, the cigar lounge and a room that eases from dinner into late-night music.',
+      'Order Uptown Vibes tacos or a SoHo New York strip, then explore the signature cocktails and hookah menu.',
     hours: ['18:00', '19:00', '20:00', '21:00', '22:00'],
     attire: 'Dressy casual',
-    picks: ['Steak dinner', 'Cigar lounge', 'Celebrations'],
+    picks: ['Dinner', 'Cocktails', 'Hookah'],
   },
   {
     id: 'violet',
@@ -244,6 +244,7 @@ export type Inquiry = {
   notes: string;
 };
 export type RecordRow = Inquiry & {
+  offer?: TableOffer;
   checkedIn: number;
   referral: string;
   nyId: string;
@@ -254,6 +255,8 @@ export type RecordRow = Inquiry & {
   created: number;
 };
 export type Night = {
+  pass: Pass;
+  tablePayments: boolean;
   referral: { code: string; visits: number; requests: number; confirmed: number } | null;
   registered: boolean;
   billing: { enabled: boolean; test: boolean; plan: string; status: string };
@@ -296,3 +299,48 @@ export const seating = (t: string) =>
       : (+t >= 12 && +t <= 13) || +t >= 20
         ? 'Tree lounge'
         : 'VIP';
+
+// NY Social's evening seatings are unambiguous on both Houston clock-change days.
+const houstonClock = new Intl.DateTimeFormat('en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+  timeZone: 'America/Chicago',
+});
+export function tableStart(day: string, time: string) {
+  const wall = Date.parse(day + 'T' + time + ':00Z');
+  if (Number.isFinite(wall)) {
+    for (const hours of [5, 6]) {
+      const instant = wall + hours * 3600000;
+      if (houstonClock.format(instant) === time) return instant;
+    }
+  }
+  return NaN;
+}
+export const tableEnd = (time: string) =>
+  clock(String((Number(time.slice(0, 2)) + 2) % 24).padStart(2, '0') + time.slice(2));
+export const nyeDate = '2026-12-31';
+export const lateTable = (id: string, day: string, time: string) =>
+  id === 'ny-social' && day !== nyeDate && time >= '21:00';
+export type Pass = {
+  memberId: string;
+  phone: string;
+  birthDate: string;
+  preference: string;
+  photoUpdated: number;
+  manual: boolean;
+  complete: boolean;
+};
+export type TableOffer = {
+  enabled: boolean;
+  test: boolean;
+  status: string;
+  expiresAt: number;
+  source: string;
+  start: number;
+  end: number;
+  memberId?: string;
+  showPhoto?: boolean;
+  paid: boolean;
+  canCheckIn: boolean;
+};

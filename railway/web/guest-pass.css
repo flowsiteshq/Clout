@@ -1,0 +1,175 @@
+.guest-pass {
+  margin-bottom: 24px;
+}
+.guest-pass fieldset {
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  border: 0;
+}
+.guest-pass .gp-ticket {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 18px;
+  border-radius: 17px;
+  border: 1px solid #ebc28155;
+  background:
+    radial-gradient(ellipse at top left, #7451264a, transparent 78%),
+    linear-gradient(110deg, #241e23, #121018);
+  overflow-wrap: anywhere;
+}
+.gp-ticket > div {
+  min-width: 0;
+}
+.gp-ticket > div:only-child {
+  grid-column: 1 / -1;
+}
+.gp-ticket .gp-mark {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  letter-spacing: 0.21em;
+  font-size: 0.79rem;
+  color: var(--gold);
+  text-transform: uppercase;
+}
+.gp-ticket > svg {
+  width: min(116px, 29vw);
+  height: auto;
+  border-radius: 7px;
+}
+.gp-ticket strong {
+  grid-column: 1 / -1;
+  text-align: center;
+  border-top: 1px dashed #ebc28155;
+  padding-top: 10px;
+  font-family: ui-monospace, monospace;
+  color: var(--gold);
+  letter-spacing: 0.04em;
+  font-size: 0.86rem;
+}
+.guest-pass small {
+  display: block;
+  color: #ccc6cf;
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+.gp-ticket small {
+  margin-top: 4px;
+}
+.guest-pass .gp-check {
+  margin-top: 22px;
+}
+.gp-check legend {
+  font-weight: 700;
+  padding: 0;
+  margin-bottom: 10px;
+}
+.gp-options {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 8px;
+}
+.gp-options button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  gap: 7px;
+  padding: 5px;
+  min-height: 48px;
+  font-size: 0.91rem;
+}
+.gp-options button[aria-pressed='true'] {
+  background: #e9ba7720;
+  border-color: var(--gold);
+  color: var(--gold);
+  font-weight: 700;
+}
+.gp-preview,
+.gp-privacy,
+.gp-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 16px;
+}
+.gp-preview img {
+  border-radius: 14px;
+  width: min(110px, 36%);
+  aspect-ratio: 1;
+}
+.gp-actions {
+  flex-wrap: wrap;
+}
+.gp-preview .gp-actions {
+  margin-top: 4px;
+  gap: 3px 12px;
+}
+.gp-actions .btn {
+  padding: 0 18px;
+  min-height: 46px;
+}
+.gp-actions .inline {
+  min-height: 38px;
+}
+.gp-privacy {
+  align-items: flex-start;
+  gap: 9px;
+}
+.gp-privacy svg {
+  color: var(--gold);
+  margin-top: 2px;
+}
+.guest-pass label.adult {
+  align-items: flex-start;
+  cursor: pointer;
+  line-height: 1.35;
+}
+.gp-camera {
+  margin-top: 16px;
+  text-align: center;
+}
+.gp-camera .gp-actions {
+  justify-content: center;
+  margin-top: 12px;
+}
+.gp-frame {
+  position: relative;
+  width: min(100%, 316px, 47dvh);
+  margin: 0 auto 9px;
+  aspect-ratio: 1;
+  border-radius: 16px;
+  overflow: hidden;
+  background: var(--ink);
+}
+.gp-frame video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+.gp-frame::after {
+  content: '';
+  position: absolute;
+  inset: 8% 18%;
+  border: 2px solid #f8dfb7e6;
+  border-radius: 50%;
+  box-shadow: 0 0 0 300px #09090e60;
+}
+@media (max-width: 480px) {
+  .guest-pass .gp-ticket {
+    padding: 14px;
+  }
+  .inside .gp-ticket h3 {
+    font-size: 1.7rem;
+  }
+  .guest-pass .gp-options button {
+    font-size: 0.84rem;
+  }
+}

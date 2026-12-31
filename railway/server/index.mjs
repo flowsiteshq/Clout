@@ -1,3 +1,4 @@
+import { createPass } from './pass.mjs';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
@@ -58,7 +59,20 @@ export function createApp({
   const accounts = createAccounts(db, { secure }),
     host = createHost(accounts, { secure, secret: env.CLOUT_BRIDGE_KEY }),
     billing = createBilling(db, { env }),
-    night = createNight(db, bridge, billing);
+    pass = createPass(db, env.CLOUT_PROFILE_KEY),
+    night = createNight(db, bridge, billing, pass);
+  let servicing = false;
+  const maintenance = setInterval(async () => {
+    if (servicing) return;
+    servicing = true;
+    try {
+      await night.maintain();
+    } catch {
+      console.warn('Table maintenance will retry');
+    } finally {
+      servicing = false;
+    }
+  }, 60000).unref();
   const files = new Map();
   for (const file of readdirSync(assets, { recursive: true }))
     if (mime[extname(file)]) files.set('/' + file, readFileSync(join(assets, file)));
@@ -80,7 +94,7 @@ export function createApp({
   if (probe) void selfTest();
   billing
     .verify()
-    .then((ok) => console.log(ok ? 'Membership billing verified' : 'Paid memberships disabled'));
+    .then((ok) => console.log(ok ? 'Clout Stripe account verified' : 'Clout checkout disabled'));
   const rates = new Map();
   function limit(req, cost) {
     const ip =
@@ -103,7 +117,7 @@ export function createApp({
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=()');
+    res.setHeader('Permissions-Policy', 'geolocation=(), camera=(self), microphone=()');
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: https://nysocial-houston-production.up.railway.app; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
@@ -114,6 +128,14 @@ export function createApp({
         path = url.pathname,
         read = req.method === 'GET' || req.method === 'HEAD';
       if (read) {
+        if (path === '/health/tables') {
+          const info = billing.tables.info();
+          return json({
+            ok: true,
+            profiles: /^[a-f0-9]{64}$/i.test(env.CLOUT_PROFILE_KEY || ''),
+            livePayments: info.enabled && !info.test,
+          });
+        }
         if (path === '/health')
           return json({
             ok: db.prepare('SELECT 1 AS healthy').get().healthy === 1,
@@ -121,11 +143,34 @@ export function createApp({
             version: 2,
           });
         if (path === '/health/integration') return json(checks, checks.ok ? 200 : 503);
+        if (
+          secure &&
+          req.headers.host === 'clout-production-933e.up.railway.app' &&
+          (path === '/auth/host' || path === '/tables')
+        ) {
+          res.writeHead(302, { location: 'https://clout.events' + path + url.search });
+          return res.end();
+        }
+        if (path === '/api/pass/photo') {
+          limit(req, 5);
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+          if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')
+            fail(403, 'Photo access denied.');
+          const photo = await night.photo(accounts.identify(req, res), url.searchParams.get('booking'));
+          res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': photo.length });
+          return res.end(photo);
+        }
+        if (path === '/api/tables') {
+          limit(req, 1);
+          return json({
+            unavailable: night.unavailable(url.searchParams.get('date'), url.searchParams.get('time')),
+          });
+        }
         if (routes.has(path)) {
           res.writeHead(302, { location: routes.get(path) });
           return res.end();
         }
-        const key = path === '/' ? '/index.html' : path;
+        const key = path === '/' || path === '/tables' ? '/index.html' : path;
         if (files.has(key)) {
           const ext = extname(key),
             file = files.get(key);
@@ -150,7 +195,11 @@ export function createApp({
       if (req.method !== 'POST') fail(405, 'Method not allowed.');
       if (path === '/api/billing/webhook')
         return json(await billing.webhook(await rawBody(req, 524288), req.headers['stripe-signature']));
-      if (!['/api/night', '/api/auth', '/api/billing/checkout', '/api/billing/portal'].includes(path))
+      if (
+        !['/api/night', '/api/pass', '/api/auth', '/api/billing/checkout', '/api/billing/portal'].includes(
+          path,
+        )
+      )
         fail(404, 'Page not found.');
       const origin = req.headers.origin;
       if (
@@ -160,7 +209,8 @@ export function createApp({
         (origin && origin !== (secure ? 'https://' : 'http://') + req.headers.host)
       )
         fail(403, 'Open CLOUT to make changes.');
-      const raw = await rawBody(req);
+      if (path === '/api/pass') limit(req, 15);
+      const raw = await rawBody(req, path === '/api/pass' ? 214000 : 16000);
       let body;
       try {
         body = JSON.parse(raw);
@@ -170,6 +220,7 @@ export function createApp({
       if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'Check your details.');
       limit(req, body.action === 'create' ? 10 : 3);
       const user = accounts.identify(req, res);
+      if (path === '/api/pass') return json(pass.save(user, body));
       if (path === '/api/auth') {
         await accounts.auth(user, body, req, res);
         return json({ ok: true });
@@ -193,6 +244,7 @@ export function createApp({
     close: async () => {
       stopped = true;
       clearTimeout(timer);
+      clearInterval(maintenance);
       await new Promise((done) => server.close(done));
       db.close();
     },

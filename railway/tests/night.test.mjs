@@ -171,7 +171,10 @@ test('NY requires consent and valid contact, table, age, date and party details 
     await assert.rejects(change(guest, create(bad)), { status: 400 });
   assert.equal(calls.length, 0);
   assert.equal((await read(guest)).requests.length, 0);
-  await change(guest, create({ day: '2027-02-25', time: '21:00', phone: '', table: '' }));
+  await assert.rejects(change(guest, create({ day: '2027-02-25', time: '21:00', phone: '', table: '' })), {
+    status: 400,
+  });
+  await change(guest, create({ day: '2027-02-26', time: '18:00', phone: '', table: '' }));
   await change(guest, create({ day: '2027-05-26', size: 12, table: tables.at(-1) }));
   assert.equal(calls.length, 2);
 });

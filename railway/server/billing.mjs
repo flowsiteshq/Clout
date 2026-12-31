@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import Stripe from 'stripe';
+import { createTablePayments } from './table-payments.mjs';
 
 const tiers = new Map([
   ['Clout', 9999],
@@ -44,6 +45,7 @@ export function createBilling(db, { env = process.env, client } = {}) {
   const configured = !!mode && /^acct_[A-Za-z0-9]+$/.test(account) && /^whsec_\S+$/.test(secret);
   const stripe = client ?? (configured && new Stripe(key, { timeout: 8000, maxNetworkRetries: 1 }));
   let enabled = false;
+  const tablesOnly = env.CLOUT_TABLES_ONLY === '1';
   db.exec(`
     CREATE TABLE IF NOT EXISTS clout_memberships (
       scope TEXT NOT NULL, owner TEXT NOT NULL, customer TEXT NOT NULL,
@@ -58,6 +60,14 @@ export function createBilling(db, { env = process.env, client } = {}) {
   `);
   const member = (id) =>
     db.prepare('SELECT * FROM clout_memberships WHERE scope=? AND owner=?').get(scope, id);
+  const tables = createTablePayments(db, {
+    stripe,
+    scope,
+    test,
+    exclusive,
+    BillingError,
+    enabled: () => enabled && (tablesOnly || env.CLOUT_TABLE_PAYMENTS === '1'),
+  });
 
   async function verify() {
     enabled = false;
@@ -73,20 +83,21 @@ export function createBilling(db, { env = process.env, client } = {}) {
   }
 
   function info(user) {
-    const row = enabled && user?.registered && member(user.id);
-    return { enabled, test, plan: row?.plan ?? 'Social', status: row?.status ?? 'none' };
+    const subscriptions = enabled && !tablesOnly;
+    const row = subscriptions && user?.registered && member(user.id);
+    return { enabled: subscriptions, test, plan: row?.plan ?? 'Social', status: row?.status ?? 'none' };
   }
 
   // Serialize checkout and webhook reconciliation for a member on the SQLite service.
   const pending = new Map();
-  async function exclusive(owner, work) {
+  async function exclusive(owner, work, onError = unavailable) {
     const next = (pending.get(owner) ?? Promise.resolve()).then(work, work);
     pending.set(owner, next);
     try {
       return await next;
     } catch (err) {
       if (err instanceof BillingError) throw err;
-      unavailable(); // Never surface provider errors, credentials or customer details.
+      onError(); // Never surface provider errors, credentials or customer details.
     } finally {
       if (pending.get(owner) === next) pending.delete(owner);
     }
@@ -94,7 +105,7 @@ export function createBilling(db, { env = process.env, client } = {}) {
 
   function registered(user) {
     if (!user?.registered || !user.id) throw new BillingError(401, 'Sign in to manage membership.');
-    if (!enabled) unavailable();
+    if (!enabled || tablesOnly) unavailable();
   }
 
   async function ensureCustomer(user) {
@@ -258,6 +269,7 @@ export function createBilling(db, { env = process.env, client } = {}) {
     if (event.livemode !== !test || (event.account && event.account !== account))
       throw new BillingError(400, 'Incorrect Stripe account or mode.');
     const receipt = { received: true };
+    if (await tables.webhook(event)) return receipt;
     if (!handled.has(event.type)) return receipt;
     const obj = event.data.object,
       customer = objectId(obj.customer);
@@ -275,11 +287,15 @@ export function createBilling(db, { env = process.env, client } = {}) {
         await reconcile(current, subId);
       }
       if (event.type.startsWith('checkout.session.') && current.checkout === obj.id) reset(current);
-      db.prepare('INSERT OR IGNORE INTO clout_billing_events VALUES(?,?,?)').run(scope, event.id, Date.now());
+      db.prepare('INSERT OR IGNORE INTO clout_billing_events VALUES(?,?,?)').run(
+        scope,
+        event.id,
+        Date.now(),
+      );
       db.prepare('DELETE FROM clout_billing_events WHERE received<?').run(Date.now() - 31 * 86400000);
       return receipt;
     });
   }
 
-  return { info, checkout, portal, webhook, verify };
+  return { info, checkout, portal, webhook, verify, tables };
 }
