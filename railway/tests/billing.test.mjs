@@ -179,7 +179,7 @@ test('live table startup accepts a pasted setting and fails closed with safe dia
   assert.equal(warnings.pop(), 'Clout Stripe verification failed: merchant mismatch');
   for (const [statusCode, reason] of [
     [401, 'key rejected'],
-    [403, 'account read denied'],
+    [403, 'permission required rak_account_read'],
     [503, 'provider unavailable'],
   ]) {
     client.accounts.retrieve = async () => {
@@ -189,6 +189,45 @@ test('live table startup accepts a pasted setting and fails closed with safe dia
     assert.equal(tables.tables.info().enabled, false);
     assert.deepEqual(warnings.splice(0), ['Clout Stripe verification failed: ' + reason]);
   }
+});
+
+test('temporary Stripe denials recover only after rechecking the merchant, with backoff', async (t) => {
+  const { db, env, client } = fixture(t);
+  const original = client.accounts.retrieve;
+  const warnings = [];
+  let now = 123456789,
+    calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  client.accounts.retrieve = async () => {
+    calls++;
+    throw Object.assign(new Error('restricted key'), {
+      statusCode: 403,
+      raw: { message: 'Missing rak_merchant_read for ' + env.CLOUT_STRIPE_SECRET_KEY },
+    });
+  };
+  const b = createBilling(db, { env, client, warn: (msg) => warnings.push(msg) });
+  assert.equal(await b.verify(), false);
+  assert.equal(await b.retryVerification(), false);
+  assert.equal(calls, 1);
+  now += 60000;
+  assert.equal(await b.retryVerification(), false);
+  assert.equal(calls, 2);
+  assert.deepEqual(warnings, ['Clout Stripe verification failed: permission required rak_merchant_read']);
+  client.accounts.retrieve = original;
+  now += 60000;
+  assert.equal(await b.retryVerification(), false);
+  assert.equal(b.info(user).enabled, false);
+  now += 60000;
+  assert.equal(await b.retryVerification(), true);
+  assert.equal(b.info(user).enabled, true);
+  now += 20 * 60000;
+  assert.equal(await b.retryVerification(), false);
+  client.accounts.retrieve = async () => ({ id: 'acct_Other', charges_enabled: true });
+  assert.equal(await b.verify(), false);
+  client.accounts.retrieve = original;
+  now += 20 * 60000;
+  assert.equal(await b.retryVerification(), false);
+  assert.equal(b.info(user).enabled, false);
 });
 
 test('checkout requires registration and server pricing, reuses open links and expires replaced ones', async (t) => {

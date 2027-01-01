@@ -44,10 +44,14 @@ function setting(env, name) {
 function accountFailure(error) {
   if (error?.statusCode === 401) return 'key rejected';
   if (error?.statusCode === 403) {
-    const message = String(error.message ?? '');
-    if (/IP address/i.test(message)) return 'network access restricted';
-    if (/\brak_connected_account_read\b/.test(message)) return 'connected account read denied';
-    if (/\brak_account_read\b/.test(message)) return 'account read denied';
+    const message = String(error.raw?.message ?? error.message ?? '');
+    if (/IP address|access policy/i.test(message)) return 'network access restricted';
+    // Keep only Stripe's permission identifiers, which can be looked up in Edit key.
+    const permission = message.match(
+      /\b(?:rak_[a-z_]{2,60}|[a-z]{3,24}(?:_[a-z]{2,24}){0,3}_(?:read|write))\b/,
+    );
+    if (permission && !/^(?:acct|live|test|whsec|sk|rk|pk)_/.test(permission[0]))
+      return 'permission required ' + permission[0];
     return 'account access denied';
   }
   if (error?.statusCode === 429) return 'rate limited';
@@ -74,6 +78,9 @@ export function createBilling(db, { env = process.env, client, warn = console.wa
   const configured = !issue;
   const stripe = client ?? (configured && new Stripe(key, { timeout: 8000, maxNetworkRetries: 1 }));
   let enabled = false;
+  let retryAt = 0,
+    delay = 60000,
+    lastProblem;
   const tablesOnly = setting(env, 'CLOUT_TABLES_ONLY') === '1';
   db.exec(`
     CREATE TABLE IF NOT EXISTS clout_memberships (
@@ -100,8 +107,14 @@ export function createBilling(db, { env = process.env, client, warn = console.wa
 
   async function verify() {
     enabled = false;
-    const disabled = (reason) => {
-      warn('Clout Stripe verification failed: ' + reason);
+    retryAt = 0;
+    const disabled = (reason, retry = false) => {
+      if (reason !== lastProblem) warn('Clout Stripe verification failed: ' + reason);
+      lastProblem = reason;
+      if (retry) {
+        retryAt = Date.now() + delay;
+        delay = Math.min(delay * 2, 15 * 60000);
+      }
       return false;
     };
     if (issue) return disabled(issue);
@@ -109,12 +122,25 @@ export function createBilling(db, { env = process.env, client, warn = console.wa
       // GET /v1/account verifies the key's owner, without targeting a connected account.
       const merchant = await stripe.accounts.retrieve();
       if (merchant.id !== account) return disabled('merchant mismatch');
-      if (merchant.charges_enabled !== true) return disabled('charges disabled');
+      if (merchant.charges_enabled !== true) return disabled('charges disabled', true);
       enabled = true;
+      delay = 60000;
+      lastProblem = undefined;
     } catch (error) {
-      return disabled(accountFailure(error));
+      const status = error?.statusCode;
+      return disabled(
+        accountFailure(error),
+        status === 403 || status === 429 || status >= 500 || error?.type === 'StripeConnectionError',
+      );
     }
     return enabled;
+  }
+
+  // Use the existing maintenance tick. A changed key permission can recover
+  // without redeploying. Never retry bad credentials or a different merchant.
+  async function retryVerification() {
+    if (!retryAt || Date.now() < retryAt) return false;
+    return verify();
   }
 
   function info(user) {
@@ -328,5 +354,5 @@ export function createBilling(db, { env = process.env, client, warn = console.wa
     });
   }
 
-  return { info, checkout, portal, webhook, verify, tables };
+  return { info, checkout, portal, webhook, verify, retryVerification, tables };
 }

@@ -66,6 +66,7 @@ export function createApp({
     if (servicing) return;
     servicing = true;
     try {
+      if (await billing.retryVerification()) console.log('Clout Stripe account verified');
       await night.maintain();
     } catch {
       console.warn('Table maintenance will retry');
