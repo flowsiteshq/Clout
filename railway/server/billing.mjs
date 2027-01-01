@@ -33,19 +33,48 @@ function urlFor(session, origin) {
   return { url: session.url };
 }
 
-export function createBilling(db, { env = process.env, client } = {}) {
-  const {
-    CLOUT_STRIPE_ACCOUNT_ID: account,
-    CLOUT_STRIPE_SECRET_KEY: key,
-    CLOUT_STRIPE_WEBHOOK_SECRET: secret,
-  } = env;
-  const mode = /^[rs]k_(test|live)_\S+$/.exec(key)?.[1];
+// Accept copy/paste from a single .env line without interpreting other variables.
+function setting(env, name) {
+  let value = (env[name] ?? '').trim();
+  if (value.startsWith(name + '=')) value = value.slice(name.length + 1).trim();
+  return value.replace(/^(["'])(.*)\1$/, '$2').trim();
+}
+
+// Never log Stripe errors, request bodies, or configuration values.
+function accountFailure(error) {
+  if (error?.statusCode === 401) return 'key rejected';
+  if (error?.statusCode === 403) {
+    const message = String(error.message ?? '');
+    if (/IP address/i.test(message)) return 'network access restricted';
+    if (/\brak_connected_account_read\b/.test(message)) return 'connected account read denied';
+    if (/\brak_account_read\b/.test(message)) return 'account read denied';
+    return 'account access denied';
+  }
+  if (error?.statusCode === 429) return 'rate limited';
+  if (error?.statusCode >= 500 || error?.type === 'StripeConnectionError') return 'provider unavailable';
+  return 'account lookup failed';
+}
+
+export function createBilling(db, { env = process.env, client, warn = console.warn } = {}) {
+  const account = setting(env, 'CLOUT_STRIPE_ACCOUNT_ID');
+  const key = setting(env, 'CLOUT_STRIPE_SECRET_KEY');
+  const secret = setting(env, 'CLOUT_STRIPE_WEBHOOK_SECRET');
+  const mode = /^[rs]k_(test|live)_[A-Za-z0-9_-]+$/.exec(key)?.[1];
   const test = mode === 'test',
     scope = account + ':' + mode;
-  const configured = !!mode && /^acct_[A-Za-z0-9]+$/.test(account) && /^whsec_\S+$/.test(secret);
+  function configError() {
+    if (!key) return 'missing server key';
+    if (key.startsWith('pk_')) return 'publishable key supplied';
+    if (!mode) return 'invalid server key format';
+    if (test && env.NODE_ENV === 'production') return 'test key in production';
+    if (!/^acct_[A-Za-z0-9]+$/.test(account)) return 'invalid merchant configuration';
+    if (!/^whsec_\S+$/.test(secret)) return 'invalid webhook configuration';
+  }
+  const issue = configError();
+  const configured = !issue;
   const stripe = client ?? (configured && new Stripe(key, { timeout: 8000, maxNetworkRetries: 1 }));
   let enabled = false;
-  const tablesOnly = env.CLOUT_TABLES_ONLY === '1';
+  const tablesOnly = setting(env, 'CLOUT_TABLES_ONLY') === '1';
   db.exec(`
     CREATE TABLE IF NOT EXISTS clout_memberships (
       scope TEXT NOT NULL, owner TEXT NOT NULL, customer TEXT NOT NULL,
@@ -71,13 +100,19 @@ export function createBilling(db, { env = process.env, client } = {}) {
 
   async function verify() {
     enabled = false;
-    if (!configured) return false;
+    const disabled = (reason) => {
+      warn('Clout Stripe verification failed: ' + reason);
+      return false;
+    };
+    if (issue) return disabled(issue);
     try {
       // GET /v1/account verifies the key's owner, without targeting a connected account.
       const merchant = await stripe.accounts.retrieve();
-      enabled = merchant.id === account && merchant.charges_enabled === true;
-    } catch {
-      return false;
+      if (merchant.id !== account) return disabled('merchant mismatch');
+      if (merchant.charges_enabled !== true) return disabled('charges disabled');
+      enabled = true;
+    } catch (error) {
+      return disabled(accountFailure(error));
     }
     return enabled;
   }
@@ -287,11 +322,7 @@ export function createBilling(db, { env = process.env, client } = {}) {
         await reconcile(current, subId);
       }
       if (event.type.startsWith('checkout.session.') && current.checkout === obj.id) reset(current);
-      db.prepare('INSERT OR IGNORE INTO clout_billing_events VALUES(?,?,?)').run(
-        scope,
-        event.id,
-        Date.now(),
-      );
+      db.prepare('INSERT OR IGNORE INTO clout_billing_events VALUES(?,?,?)').run(scope, event.id, Date.now());
       db.prepare('DELETE FROM clout_billing_events WHERE received<?').run(Date.now() - 31 * 86400000);
       return receipt;
     });

@@ -149,6 +149,48 @@ test('billing stays off without explicit credentials, matching merchant and enab
   assert.equal(billing.info(user).enabled, false);
 });
 
+test('live table startup accepts a pasted setting and fails closed with safe diagnostics', async (t) => {
+  const { db, env, client } = fixture(t);
+  const warnings = [];
+  const live = {
+    ...env,
+    NODE_ENV: 'production',
+    CLOUT_TABLES_ONLY: '1',
+    CLOUT_STRIPE_SECRET_KEY:
+      ' CLOUT_STRIPE_SECRET_KEY="' + env.CLOUT_STRIPE_SECRET_KEY.replace('_test_', '_live_') + '"\r\n',
+  };
+  const start = (patch = {}) =>
+    createBilling(db, { env: { ...live, ...patch }, client, warn: (msg) => warnings.push(msg) });
+  const tables = start();
+  assert.equal(await tables.verify(), true);
+  assert.equal(tables.tables.info().enabled, true);
+  assert.equal(tables.tables.info().test, false);
+  assert.equal(tables.info(user).enabled, false);
+  assert.deepEqual(warnings, []);
+  for (const [key, reason] of [
+    [env.CLOUT_STRIPE_SECRET_KEY, 'test key in production'],
+    ['pk_' + randomUUID(), 'publishable key supplied'],
+    [live.CLOUT_STRIPE_SECRET_KEY + ' extra', 'invalid server key format'],
+  ]) {
+    assert.equal(await start({ CLOUT_STRIPE_SECRET_KEY: key }).verify(), false);
+    assert.equal(warnings.pop(), 'Clout Stripe verification failed: ' + reason);
+  }
+  assert.equal(await start({ CLOUT_STRIPE_ACCOUNT_ID: 'acct_Another' }).verify(), false);
+  assert.equal(warnings.pop(), 'Clout Stripe verification failed: merchant mismatch');
+  for (const [statusCode, reason] of [
+    [401, 'key rejected'],
+    [403, 'account read denied'],
+    [503, 'provider unavailable'],
+  ]) {
+    client.accounts.retrieve = async () => {
+      throw Object.assign(new Error('rak_account_read ' + live.CLOUT_STRIPE_SECRET_KEY), { statusCode });
+    };
+    assert.equal(await tables.verify(), false);
+    assert.equal(tables.tables.info().enabled, false);
+    assert.deepEqual(warnings.splice(0), ['Clout Stripe verification failed: ' + reason]);
+  }
+});
+
 test('checkout requires registration and server pricing, reuses open links and expires replaced ones', async (t) => {
   const { billing: b, customers, sessions } = fixture(t);
   await b.verify();
